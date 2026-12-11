@@ -5,14 +5,16 @@ use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
 use opendroneid_sys as sys;
 
+#[cfg(feature = "chrono")]
+use crate::{chrono_from_odid_epoch, chrono_to_odid_epoch};
 use crate::{
     constants::{AUTH_FIRST_PAGE_DATA_SIZE, AUTH_MAX_PAGES, AUTH_NEXT_PAGE_DATA_SIZE},
     error::Error,
     macros,
     message::{Message, MessageInternal},
 };
-#[cfg(feature = "chrono")]
-use crate::{from_odid_epoch, to_odid_epoch};
+#[cfg(feature = "jiff")]
+use crate::{jiff_from_odid_epoch, jiff_to_odid_epoch};
 
 /// Type of authentication used in the [`Auth`] message.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, FromPrimitive)]
@@ -196,11 +198,13 @@ impl Auth {
 
     /// Returns the timestamp of the first page as a `chrono::DateTime<Utc>`, or `None` for a
     /// later page.
+    ///
+    /// Returns an error if `chrono` cannot represent the timestamp, which does not happen.
     #[cfg(feature = "chrono")]
-    pub fn chrono_timestamp(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn chrono_timestamp(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, Error> {
         match self.page() {
-            AuthPage::First { timestamp, .. } => Some(from_odid_epoch(timestamp)),
-            AuthPage::Next { .. } => None,
+            AuthPage::First { timestamp, .. } => chrono_from_odid_epoch(timestamp).map(Some),
+            AuthPage::Next { .. } => Ok(None),
         }
     }
 
@@ -213,14 +217,43 @@ impl Auth {
         mut self,
         time: chrono::DateTime<chrono::Utc>,
     ) -> Result<Self, Error> {
+        self.check_first_page()?;
+        self.data.Timestamp = chrono_to_odid_epoch(time)?;
+        Ok(self)
+    }
+
+    /// Returns the timestamp of the first page as a `jiff::Timestamp`, or `None` for a later page.
+    ///
+    /// Returns an error if `jiff` cannot represent the timestamp, which does not happen.
+    #[cfg(feature = "jiff")]
+    pub fn jiff_timestamp(&self) -> Result<Option<jiff::Timestamp>, Error> {
+        match self.page() {
+            AuthPage::First { timestamp, .. } => jiff_from_odid_epoch(timestamp).map(Some),
+            AuthPage::Next { .. } => Ok(None),
+        }
+    }
+
+    /// Sets the timestamp of the first page to `time`, rounded down to whole seconds.
+    ///
+    /// Returns an error for a later page, which has no timestamp, and for a time before 2019 or
+    /// after the range of the timestamp.
+    #[cfg(feature = "jiff")]
+    pub fn with_jiff_timestamp(mut self, time: jiff::Timestamp) -> Result<Self, Error> {
+        self.check_first_page()?;
+        self.data.Timestamp = jiff_to_odid_epoch(time)?;
+        Ok(self)
+    }
+
+    /// Returns an error if this is not the first page, the only one with a timestamp.
+    #[cfg(any(feature = "chrono", feature = "jiff"))]
+    fn check_first_page(&self) -> Result<(), Error> {
         if self.data.DataPage != 0 {
             return Err(Error::InvalidValue {
                 field: "timestamp",
                 value: format!("page {} has no timestamp", self.data.DataPage),
             });
         }
-        self.data.Timestamp = to_odid_epoch(time)?;
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -328,8 +361,11 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(first.chrono_timestamp(), Some(from_odid_epoch(12345)));
-        assert_eq!(next.chrono_timestamp(), None);
+        assert_eq!(
+            first.chrono_timestamp().unwrap(),
+            Some(chrono_from_odid_epoch(12345).unwrap())
+        );
+        assert_eq!(next.chrono_timestamp().unwrap(), None);
     }
 
     #[cfg(feature = "chrono")]
@@ -341,7 +377,7 @@ mod tests {
             .and_then(|auth| auth.with_chrono_timestamp(time))
             .unwrap();
 
-        assert_eq!(round_trip(&auth).chrono_timestamp(), Some(time));
+        assert_eq!(round_trip(&auth).chrono_timestamp().unwrap(), Some(time));
         assert!(matches!(auth.page(), AuthPage::First { length: 1, .. }));
     }
 
@@ -359,6 +395,62 @@ mod tests {
         for result in [
             next.with_chrono_timestamp(utc("2026-11-10T15:42:17Z")),
             first.with_chrono_timestamp(utc("2018-12-31T23:59:59Z")),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidValue {
+                    field: "timestamp",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn auth_jiff_timestamp_is_only_on_the_first_page() {
+        let first = Auth::default().with_page(first_page(0, 1)).unwrap();
+        let next = Auth::default()
+            .with_page(AuthPage::Next {
+                index: 1,
+                data: [0; AUTH_NEXT_PAGE_DATA_SIZE],
+            })
+            .unwrap();
+
+        assert_eq!(
+            first.jiff_timestamp().unwrap(),
+            Some(jiff_from_odid_epoch(12345).unwrap())
+        );
+        assert_eq!(next.jiff_timestamp().unwrap(), None);
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn auth_jiff_timestamp_is_set_on_the_first_page() {
+        let time = "2026-11-10T15:42:17Z".parse().unwrap();
+        let auth = Auth::default()
+            .with_page(first_page(0, 1))
+            .and_then(|auth| auth.with_jiff_timestamp(time))
+            .unwrap();
+
+        assert_eq!(round_trip(&auth).jiff_timestamp().unwrap(), Some(time));
+        assert!(matches!(auth.page(), AuthPage::First { length: 1, .. }));
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn auth_jiff_timestamp_is_rejected_on_a_later_page_and_before_2019() {
+        let next = Auth::default()
+            .with_page(AuthPage::Next {
+                index: 1,
+                data: [0; AUTH_NEXT_PAGE_DATA_SIZE],
+            })
+            .unwrap();
+        let first = Auth::default().with_page(first_page(0, 1)).unwrap();
+
+        for result in [
+            next.with_jiff_timestamp("2026-11-10T15:42:17Z".parse().unwrap()),
+            first.with_jiff_timestamp("2018-12-31T23:59:59Z".parse().unwrap()),
         ] {
             assert!(matches!(
                 result,
