@@ -469,15 +469,9 @@ impl Location {
         &self,
         reference: chrono::DateTime<chrono::Utc>,
     ) -> Option<chrono::DateTime<chrono::Utc>> {
-        let offset_ms = (f64::from(self.timestamp()?) * 1000.0).round() as i64;
-        let reference_ms = reference.timestamp_millis();
-        let mut time_ms = reference_ms - reference_ms.rem_euclid(HOUR_MS) + offset_ms;
-        if time_ms - reference_ms > HOUR_MS / 2 {
-            time_ms -= HOUR_MS;
-        } else if reference_ms - time_ms > HOUR_MS / 2 {
-            time_ms += HOUR_MS;
-        }
-        chrono::DateTime::from_timestamp_millis(time_ms)
+        chrono::DateTime::from_timestamp_millis(
+            self.timestamp_millis_near(reference.timestamp_millis())?,
+        )
     }
 
     /// Sets the timestamp to the seconds of `time` since the start of its hour, `None` if it is
@@ -486,11 +480,51 @@ impl Location {
     /// The message holds tenths of a second, so the time is rounded when it is encoded.
     #[cfg(feature = "chrono")]
     pub fn with_chrono_timestamp(
-        mut self,
+        self,
         time: impl Into<Option<chrono::DateTime<chrono::Utc>>>,
     ) -> Self {
-        self.data.TimeStamp = match time.into() {
-            Some(time) => time.timestamp_millis().rem_euclid(HOUR_MS) as f32 / 1000.0,
+        self.with_timestamp_millis(time.into().map(|time| time.timestamp_millis()))
+    }
+
+    /// Returns the timestamp as the time nearest to `reference`, or `None` if it is unknown.
+    ///
+    /// The message only holds the seconds since the start of the hour. The hour is chosen so that
+    /// the time is at most half an hour away from `reference`, usually the time the message was
+    /// received. This also holds when the clock of the UA is slightly ahead of the receiver.
+    #[cfg(feature = "jiff")]
+    pub fn jiff_timestamp(&self, reference: jiff::Timestamp) -> Option<jiff::Timestamp> {
+        jiff::Timestamp::from_millisecond(self.timestamp_millis_near(reference.as_millisecond())?)
+            .ok()
+    }
+
+    /// Sets the timestamp to the seconds of `time` since the start of its hour, `None` if it is
+    /// unknown.
+    ///
+    /// The message holds tenths of a second, so the time is rounded when it is encoded.
+    #[cfg(feature = "jiff")]
+    pub fn with_jiff_timestamp(self, time: impl Into<Option<jiff::Timestamp>>) -> Self {
+        self.with_timestamp_millis(time.into().map(|time| time.as_millisecond()))
+    }
+
+    /// Returns the timestamp in milliseconds since the Unix epoch nearest to `reference_ms`, or
+    /// `None` if it is unknown.
+    #[cfg(any(feature = "chrono", feature = "jiff"))]
+    fn timestamp_millis_near(&self, reference_ms: i64) -> Option<i64> {
+        let offset_ms = (f64::from(self.timestamp()?) * 1000.0).round() as i64;
+        let mut time_ms = reference_ms - reference_ms.rem_euclid(HOUR_MS) + offset_ms;
+        if time_ms - reference_ms > HOUR_MS / 2 {
+            time_ms -= HOUR_MS;
+        } else if reference_ms - time_ms > HOUR_MS / 2 {
+            time_ms += HOUR_MS;
+        }
+        Some(time_ms)
+    }
+
+    /// Sets the timestamp from milliseconds since the Unix epoch, `None` if it is unknown.
+    #[cfg(any(feature = "chrono", feature = "jiff"))]
+    fn with_timestamp_millis(mut self, time_ms: Option<i64>) -> Self {
+        self.data.TimeStamp = match time_ms {
+            Some(time_ms) => time_ms.rem_euclid(HOUR_MS) as f32 / 1000.0,
             None => sys::INV_TIMESTAMP as f32,
         };
         self
@@ -498,7 +532,7 @@ impl Location {
 }
 
 /// Number of milliseconds in an hour, the range of the [`Location`] timestamp.
-#[cfg(feature = "chrono")]
+#[cfg(any(feature = "chrono", feature = "jiff"))]
 const HOUR_MS: i64 = 3_600_000;
 
 #[cfg(test)]
@@ -689,6 +723,47 @@ mod tests {
             Location::default()
                 .with_chrono_timestamp(time)
                 .with_chrono_timestamp(None)
+                .timestamp(),
+            None
+        );
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn location_jiff_timestamp_is_nearest_to_the_reference() {
+        for (seconds, reference, expected) in [
+            (600.0, "2026-11-10T15:20:00Z", "2026-11-10T15:10:00Z"),
+            // Sent just before the hour, received just after it.
+            (3598.0, "2026-11-10T15:00:10Z", "2026-11-10T14:59:58Z"),
+            // Clock of the UA slightly ahead of the receiver.
+            (0.5, "2026-11-10T14:59:59Z", "2026-11-10T15:00:00.500Z"),
+            (1800.0, "2026-11-10T15:00:00Z", "2026-11-10T15:30:00Z"),
+        ] {
+            let location = Location::default().with_timestamp(seconds).unwrap();
+
+            assert_eq!(
+                location.jiff_timestamp(reference.parse().unwrap()),
+                Some(expected.parse().unwrap())
+            );
+        }
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn location_jiff_timestamp_round_trips() {
+        let time = "2026-11-10T15:42:17.300Z".parse().unwrap();
+        let decoded = round_trip(&Location::default().with_jiff_timestamp(time));
+
+        assert_eq!(decoded.timestamp(), Some(2537.3));
+        assert_eq!(
+            decoded.jiff_timestamp("2026-11-10T15:42:18Z".parse().unwrap()),
+            Some(time)
+        );
+        assert_eq!(Location::default().jiff_timestamp(time), None);
+        assert_eq!(
+            Location::default()
+                .with_jiff_timestamp(time)
+                .with_jiff_timestamp(None)
                 .timestamp(),
             None
         );

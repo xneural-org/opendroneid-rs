@@ -13,7 +13,9 @@ use crate::{
     values::{checked_altitude, none_if},
 };
 #[cfg(feature = "chrono")]
-use crate::{from_odid_epoch, to_odid_epoch};
+use crate::{chrono_from_odid_epoch, chrono_to_odid_epoch};
+#[cfg(feature = "jiff")]
+use crate::{jiff_from_odid_epoch, jiff_to_odid_epoch};
 
 /// Type of the [`System::operator_location`]. Accessible through [`OperatorLocation::location_type`].
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, FromPrimitive)]
@@ -270,23 +272,27 @@ impl System {
 
     /// Returns the timestamp in seconds since 2019-01-01 00:00:00 UTC.
     ///
-    /// With the `chrono` feature, `System::chrono_timestamp` returns it as a time.
+    /// With the `chrono` or `jiff` feature, `System::chrono_timestamp` or `System::jiff_timestamp`
+    /// returns it as a time.
     pub fn timestamp(&self) -> u32 {
         self.data.Timestamp
     }
 
     /// Sets the timestamp in seconds since 2019-01-01 00:00:00 UTC.
     ///
-    /// With the `chrono` feature, `System::with_chrono_timestamp` sets it from a time.
+    /// With the `chrono` or `jiff` feature, `System::with_chrono_timestamp` or
+    /// `System::with_jiff_timestamp` sets it from a time.
     pub fn with_timestamp(mut self, timestamp: u32) -> Self {
         self.data.Timestamp = timestamp;
         self
     }
 
     /// Returns the timestamp as a `chrono::DateTime<Utc>`.
+    ///
+    /// Returns an error if `chrono` cannot represent the timestamp, which does not happen.
     #[cfg(feature = "chrono")]
-    pub fn chrono_timestamp(&self) -> chrono::DateTime<chrono::Utc> {
-        from_odid_epoch(self.data.Timestamp)
+    pub fn chrono_timestamp(&self) -> Result<chrono::DateTime<chrono::Utc>, Error> {
+        chrono_from_odid_epoch(self.data.Timestamp)
     }
 
     /// Sets the timestamp to `time`, rounded down to whole seconds.
@@ -297,7 +303,24 @@ impl System {
         mut self,
         time: chrono::DateTime<chrono::Utc>,
     ) -> Result<Self, Error> {
-        self.data.Timestamp = to_odid_epoch(time)?;
+        self.data.Timestamp = chrono_to_odid_epoch(time)?;
+        Ok(self)
+    }
+
+    /// Returns the timestamp as a `jiff::Timestamp`.
+    ///
+    /// Returns an error if `jiff` cannot represent the timestamp, which does not happen.
+    #[cfg(feature = "jiff")]
+    pub fn jiff_timestamp(&self) -> Result<jiff::Timestamp, Error> {
+        jiff_from_odid_epoch(self.data.Timestamp)
+    }
+
+    /// Sets the timestamp to `time`, rounded down to whole seconds.
+    ///
+    /// Returns an error for a time before 2019 or after the range of the timestamp.
+    #[cfg(feature = "jiff")]
+    pub fn with_jiff_timestamp(mut self, time: jiff::Timestamp) -> Result<Self, Error> {
+        self.data.Timestamp = jiff_to_odid_epoch(time)?;
         Ok(self)
     }
 }
@@ -409,7 +432,7 @@ mod tests {
 
         assert_eq!(system.timestamp(), 248_024_537);
         assert_eq!(
-            round_trip(&system).chrono_timestamp(),
+            round_trip(&system).chrono_timestamp().unwrap(),
             utc("2026-11-10T15:42:17Z")
         );
     }
@@ -418,6 +441,34 @@ mod tests {
     #[test]
     fn system_chrono_timestamp_before_2019_is_rejected() {
         let result = System::default().with_chrono_timestamp(utc("2018-12-31T23:59:59Z"));
+
+        assert!(matches!(
+            result,
+            Err(Error::InvalidValue {
+                field: "timestamp",
+                ..
+            })
+        ));
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn system_jiff_timestamp_round_trips() {
+        let system = System::default()
+            .with_jiff_timestamp("2026-11-10T15:42:17.9Z".parse().unwrap())
+            .unwrap();
+
+        assert_eq!(system.timestamp(), 248_024_537);
+        assert_eq!(
+            round_trip(&system).jiff_timestamp().unwrap(),
+            "2026-11-10T15:42:17Z".parse().unwrap()
+        );
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn system_jiff_timestamp_before_2019_is_rejected() {
+        let result = System::default().with_jiff_timestamp("2018-12-31T23:59:59Z".parse().unwrap());
 
         assert!(matches!(
             result,

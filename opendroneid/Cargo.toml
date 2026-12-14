@@ -11,6 +11,7 @@ readme = "README.md"
 [dependencies]
 bytes = { version = "1", default-features = false }
 chrono = { version = "0.4", default-features = false, optional = true, features = ["now", "std"] }
+jiff = { version = "1", default-features = false, optional = true, features = ["std"] }
 num-traits = { version = "0.2" }
 num-derive = { version = "0.4" }
 opendroneid-sys = { version = "0.1.4", path = "../opendroneid-sys", default-features = false }
@@ -19,3 +20,4 @@ uuid = { version = "1", default-features = false }
 
 [features]
 chrono = ["dep:chrono"]
+jiff = ["dep:jiff"]

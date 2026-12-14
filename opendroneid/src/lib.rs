@@ -26,7 +26,7 @@ mod self_id;
 mod system;
 #[cfg(test)]
 mod testing;
-#[cfg(feature = "chrono")]
+#[cfg(any(feature = "chrono", feature = "jiff"))]
 mod time;
 mod uas_data;
 mod utils;
@@ -41,7 +41,7 @@ pub use message::*;
 pub use operator_id::*;
 pub use self_id::*;
 pub use system::*;
-#[cfg(feature = "chrono")]
+#[cfg(any(feature = "chrono", feature = "jiff"))]
 pub use time::*;
 pub use uas_data::*;
 pub use uuid::Uuid;
